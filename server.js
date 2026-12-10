@@ -1,4 +1,3 @@
-
 'use strict';
 
 // T-Corp Camera Gateway v4.2.0

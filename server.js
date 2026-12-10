@@ -10,153 +10,160 @@ const app = express();
 
 const PORT = Number(process.env.PORT || 10000);
 const API_KEY = process.env.CAMERA_API_KEY || "";
-
-const PUBLIC_BASE_URL = (
-  process.env.PUBLIC_BASE_URL ||
-  process.env.RENDER_EXTERNAL_URL ||
-  ""
-).replace(/\/+$/, "");
+const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || "")
+  .trim()
+  .replace(/\/+$/, "");
 
 const ROOT = path.join(os.tmpdir(), "tcorp-hls");
 
-const cameras = new Map();
+// Render Free: chỉ chạy một encoder tại một thời điểm.
+const MAX_ACTIVE_ENCODERS = 1;
 
-const MAX_FRAME_SIZE = 300 * 1024;
-const MAX_ENCODER_BUFFER = 1024 * 1024;
+// Tối ưu thử nghiệm cho Render Free.
+const OUTPUT_WIDTH = 160;
+const OUTPUT_HEIGHT = 120;
+const OUTPUT_FPS = 1;
+const HLS_SEGMENT_SECONDS = 2;
+const HLS_LIST_SIZE = 3;
+
+const cameras = new Map();
 
 fs.mkdirSync(ROOT, { recursive: true });
 
 app.disable("x-powered-by");
+app.set("trust proxy", 1);
 
-// =====================================================
-// BASIC MIDDLEWARE
-// =====================================================
+// --------------------------------------------------
+// URL VÀ XÁC THỰC
+// --------------------------------------------------
 
-app.use((req, res, next) => {
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader(
-    "Access-Control-Allow-Methods",
-    "GET, POST, OPTIONS"
-  );
-  res.setHeader(
-    "Access-Control-Allow-Headers",
-    "Content-Type, Authorization"
-  );
-
-  if (req.method === "OPTIONS") {
-    return res.sendStatus(204);
-  }
-
-  next();
-});
-
-// =====================================================
-// CAMERA ID VALIDATION
-// =====================================================
+function baseUrl(req) {
+  return PUBLIC_BASE_URL || `${req.protocol}://${req.get("host")}`;
+}
 
 function safeId(id) {
   return /^[A-Za-z0-9_-]{1,48}$/.test(id);
 }
 
-// =====================================================
-// API AUTHENTICATION
-// =====================================================
-
 function authorized(req) {
   if (!API_KEY) return false;
 
   const value = req.get("authorization") || "";
-
   return value === `Bearer ${API_KEY}`;
 }
 
-function requireAuth(req, res, next) {
-  if (!authorized(req)) {
-    return res.status(401).json({
-      ok: false,
-      error: "Unauthorized"
-    });
-  }
-
-  next();
+function isRunning(camera) {
+  return Boolean(
+    camera &&
+    camera.proc &&
+    camera.proc.exitCode === null &&
+    !camera.proc.killed
+  );
 }
 
-// =====================================================
-// CAMERA FILE HELPERS
-// =====================================================
+// --------------------------------------------------
+// THƯ MỤC HLS
+// --------------------------------------------------
 
 function cameraDirectory(id) {
   return path.join(ROOT, id);
 }
 
-function getCameraFiles(id) {
+function playlistPath(id) {
+  return path.join(cameraDirectory(id), "index.m3u8");
+}
+
+function countSegments(id) {
   const dir = cameraDirectory(id);
 
-  const playlist = path.join(dir, "index.m3u8");
-
-  let files = [];
-
-  if (fs.existsSync(dir)) {
-    try {
-      files = fs.readdirSync(dir);
-    } catch (err) {
-      console.error("Directory read error:", err.message);
-    }
+  try {
+    return fs.readdirSync(dir)
+      .filter(name => /^segment_\d+\.ts$/.test(name))
+      .length;
+  } catch {
+    return 0;
   }
-
-  const segments = files.filter(
-    name => /^segment_\d+\.ts$/.test(name)
-  );
-
-  return {
-    dir,
-    playlist,
-    playlistExists: fs.existsSync(playlist),
-    segmentCount: segments.length
-  };
 }
 
-// =====================================================
-// STOP CAMERA
-// =====================================================
+// --------------------------------------------------
+// HTTP HLS
+// --------------------------------------------------
+
+app.use("/hls", express.static(ROOT, {
+  index: false,
+  fallthrough: true,
+
+  setHeaders(res, filePath) {
+    if (filePath.endsWith(".m3u8")) {
+      res.setHeader(
+        "Content-Type",
+        "application/vnd.apple.mpegurl"
+      );
+
+      res.setHeader(
+        "Cache-Control",
+        "no-cache, no-store, must-revalidate"
+      );
+
+      res.setHeader("Pragma", "no-cache");
+      res.setHeader("Expires", "0");
+    }
+
+    if (filePath.endsWith(".ts")) {
+      res.setHeader("Content-Type", "video/mp2t");
+      res.setHeader("Cache-Control", "public, max-age=2");
+    }
+
+    res.setHeader("Access-Control-Allow-Origin", "*");
+  }
+}));
+
+// --------------------------------------------------
+// DỪNG ENCODER
+// --------------------------------------------------
 
 function stopCamera(id) {
-  const item = cameras.get(id);
+  const camera = cameras.get(id);
 
-  if (!item) return;
+  if (!camera) return;
 
-  console.log(`[CAMERA] Stopping ${id}`);
+  console.log(`[CAMERA ${id}] Stopping encoder`);
 
   try {
-    if (item.proc && !item.proc.killed) {
-      item.proc.kill("SIGTERM");
+    if (camera.proc && camera.proc.exitCode === null) {
+      camera.proc.stdin?.end();
+      camera.proc.kill("SIGTERM");
     }
-  } catch (err) {
-    console.error("Stop camera error:", err.message);
+  } catch (error) {
+    console.error(`[CAMERA ${id}] Stop error:`, error.message);
   }
 
-  cameras.delete(id);
+  camera.stoppedAt = Date.now();
 }
 
-// =====================================================
-// ONLY ONE CAMERA CAN STREAM AT A TIME
-// =====================================================
-
-function stopOtherCameras(activeId) {
-  for (const id of cameras.keys()) {
-    if (id !== activeId) {
-      stopCamera(id);
-    }
-  }
-}
-
-// =====================================================
-// START FFMPEG HLS ENCODER
-// =====================================================
+// --------------------------------------------------
+// KHỞI ĐỘNG FFMPEG
+// --------------------------------------------------
 
 function startCamera(id) {
-  stopOtherCameras(id);
   stopCamera(id);
+
+  // Chỉ giữ một encoder hoạt động để tiết kiệm CPU.
+  let activeCount = 0;
+
+  for (const [otherId, camera] of cameras.entries()) {
+    if (otherId !== id && isRunning(camera)) {
+      activeCount++;
+    }
+  }
+
+  if (activeCount >= MAX_ACTIVE_ENCODERS) {
+    for (const [otherId, camera] of cameras.entries()) {
+      if (otherId !== id && isRunning(camera)) {
+        stopCamera(otherId);
+      }
+    }
+  }
 
   const dir = cameraDirectory(id);
 
@@ -165,9 +172,7 @@ function startCamera(id) {
     force: true
   });
 
-  fs.mkdirSync(dir, {
-    recursive: true
-  });
+  fs.mkdirSync(dir, { recursive: true });
 
   const playlist = path.join(dir, "index.m3u8");
 
@@ -179,34 +184,42 @@ function startCamera(id) {
   const args = [
     "-hide_banner",
     "-loglevel", "warning",
+    "-stats",
 
-    // ESP32 sends consecutive JPEG images
+    // MJPEG nhận từ ESP32.
     "-f", "mjpeg",
-    "-framerate", "10",
+    "-framerate", String(OUTPUT_FPS),
     "-i", "pipe:0",
 
-    // Video encoding
     "-an",
+
+    // Giảm tải CPU và bộ nhớ.
+    "-vf",
+    `scale=${OUTPUT_WIDTH}:${OUTPUT_HEIGHT}:flags=fast_bilinear,format=yuv420p`,
+
+    "-r", String(OUTPUT_FPS),
     "-c:v", "libx264",
     "-preset", "ultrafast",
     "-tune", "zerolatency",
-    "-pix_fmt", "yuv420p",
+    "-profile:v", "baseline",
+    "-level", "1.0",
+    "-threads", "1",
 
-    // Limit output width to 640 pixels
-    "-vf", "scale='min(640,iw)':-2",
-
-    // Keyframe interval: approximately 2 seconds
-    "-g", "20",
-    "-keyint_min", "20",
+    "-g", String(OUTPUT_FPS * HLS_SEGMENT_SECONDS),
+    "-keyint_min", String(OUTPUT_FPS * HLS_SEGMENT_SECONDS),
     "-sc_threshold", "0",
 
-    // HLS output
+    "-b:v", "100k",
+    "-maxrate", "120k",
+    "-bufsize", "200k",
+
+    // HLS.
     "-f", "hls",
-    "-hls_time", "2",
-    "-hls_list_size", "4",
+    "-hls_time", String(HLS_SEGMENT_SECONDS),
+    "-hls_list_size", String(HLS_LIST_SIZE),
 
     "-hls_flags",
-    "delete_segments+append_list+independent_segments+omit_endlist",
+    "delete_segments+append_list+independent_segments",
 
     "-hls_segment_filename",
     segmentPattern,
@@ -215,14 +228,11 @@ function startCamera(id) {
   ];
 
   console.log(`[FFMPEG] Starting encoder: ${id}`);
+  console.log(`[FFMPEG ${id}] Output: ${OUTPUT_WIDTH}x${OUTPUT_HEIGHT} @ ${OUTPUT_FPS} FPS`);
 
-  const proc = spawn(
-    ffmpegInstaller.path,
-    args,
-    {
-      stdio: ["pipe", "ignore", "pipe"]
-    }
-  );
+  const proc = spawn(ffmpegInstaller.path, args, {
+    stdio: ["pipe", "ignore", "pipe"]
+  });
 
   const camera = {
     id,
@@ -230,10 +240,12 @@ function startCamera(id) {
     dir,
     startedAt: Date.now(),
     lastFrameAt: 0,
+    lastFrameSize: 0,
     frameCount: 0,
     totalBytes: 0,
-    lastFrameSize: 0,
-    encoderError: null
+    recoveredFrames: 0,
+    encoderError: null,
+    stoppedAt: null
   };
 
   cameras.set(id, camera);
@@ -244,200 +256,279 @@ function startCamera(id) {
     if (message) {
       console.log(`[FFMPEG ${id}] ${message}`);
     }
+
+    if (
+      /error|failed|invalid|could not/i.test(message)
+    ) {
+      camera.encoderError = message.slice(0, 500);
+    }
   });
 
-  proc.stdin.on("error", err => {
-    console.error(
-      `[FFMPEG ${id}] stdin error:`,
-      err.message
-    );
+  proc.stdin.on("error", error => {
+    camera.encoderError = error.message;
+    console.error(`[FFMPEG ${id}] Input error:`, error.message);
   });
 
-  proc.on("error", err => {
-    camera.encoderError = err.message;
-
-    console.error(
-      `[FFMPEG ${id}] process error:`,
-      err.message
-    );
+  proc.on("error", error => {
+    camera.encoderError = error.message;
+    console.error(`[FFMPEG ${id}] Process error:`, error.message);
   });
 
   proc.on("exit", (code, signal) => {
     console.log(
-      `[FFMPEG ${id}] exited code=${code}, signal=${signal}`
+      `[FFMPEG ${id}] Exited code=${code}, signal=${signal}`
     );
 
-    const current = cameras.get(id);
-
-    if (current && current.proc === proc) {
-      cameras.delete(id);
+    if (code !== 0 && code !== null) {
+      camera.encoderError =
+        camera.encoderError || `FFmpeg exit code ${code}`;
     }
   });
 
   return camera;
 }
 
-// =====================================================
+// --------------------------------------------------
 // ROOT
-// =====================================================
+// --------------------------------------------------
 
 app.get("/", (_req, res) => {
   res.json({
     service: "T-Corp Camera Gateway",
+    version: "3.0.0",
     status: "ok",
-    version: "2.0.0",
+    output: `${OUTPUT_WIDTH}x${OUTPUT_HEIGHT}`,
+    fps: OUTPUT_FPS,
     endpoints: [
       "/health",
       "/api/camera/:id/start",
       "/api/camera/:id/frame",
       "/api/camera/:id/stop",
       "/api/camera/:id/status",
-      "/viewer/:id",
       "/hls/:id/index.m3u8"
     ]
   });
 });
 
-// =====================================================
-// HEALTH CHECK
-// =====================================================
+// --------------------------------------------------
+// HEALTH
+// --------------------------------------------------
 
 app.get("/health", (_req, res) => {
   res.json({
     ok: true,
     service: "tcorp-camera-server",
-    cameraCount: cameras.size,
     cameras: [...cameras.keys()]
   });
 });
 
-// =====================================================
-// START CAMERA API
-// =====================================================
+// --------------------------------------------------
+// START CAMERA
+// --------------------------------------------------
 
 app.post(
   "/api/camera/:id/start",
-  requireAuth,
   express.json(),
   (req, res) => {
+    if (!authorized(req)) {
+      return res.sendStatus(401);
+    }
+
     const { id } = req.params;
 
     if (!safeId(id)) {
       return res.status(400).json({
-        ok: false,
-        error: "Invalid camera ID"
+        error: "invalid camera id"
       });
     }
 
-    const camera = startCamera(id);
+    startCamera(id);
 
     res.json({
       ok: true,
       cameraId: id,
-      encoderRunning: Boolean(
-        camera.proc && !camera.proc.killed
-      ),
       message: "HLS encoder started"
     });
   }
 );
 
-// =====================================================
+// --------------------------------------------------
 // RECEIVE JPEG FRAME FROM ESP32
-// =====================================================
+// --------------------------------------------------
 
 app.post(
   "/api/camera/:id/frame",
-  requireAuth,
   express.raw({
     type: [
       "image/jpeg",
       "application/octet-stream"
     ],
-    limit: MAX_FRAME_SIZE
+    limit: "300kb"
   }),
   (req, res) => {
+    if (!authorized(req)) {
+      return res.sendStatus(401);
+    }
+
     const { id } = req.params;
 
     if (!safeId(id)) {
       return res.status(400).json({
-        ok: false,
-        error: "Invalid camera ID"
+        error: "invalid camera id"
       });
     }
 
-    const frame = req.body;
-
-    // Validate JPEG
     if (
-      !Buffer.isBuffer(frame) ||
-      frame.length < 4 ||
-      frame[0] !== 0xff ||
-      frame[1] !== 0xd8 ||
-      frame[frame.length - 2] !== 0xff ||
-      frame[frame.length - 1] !== 0xd9
+      !Buffer.isBuffer(req.body) ||
+      req.body.length < 4 ||
+      req.body[0] !== 0xff ||
+      req.body[1] !== 0xd8
     ) {
       return res.status(400).json({
-        ok: false,
-        error: "Invalid JPEG frame"
+        error: "expected JPEG frame"
       });
     }
 
     let camera = cameras.get(id);
 
-    // Automatically start encoder on first frame
-    if (
-      !camera ||
-      !camera.proc ||
-      camera.proc.killed ||
-      !camera.proc.stdin.writable
-    ) {
+    if (!isRunning(camera)) {
       camera = startCamera(id);
     }
 
-    // Prevent unlimited input buffering
-    if (
-      camera.proc.stdin.writableLength >
-      MAX_ENCODER_BUFFER
-    ) {
-      return res.status(503).json({
+    // Nếu FFmpeg bị nghẽn, bỏ frame mới thay vì
+    // để bộ nhớ RAM tăng không giới hạn.
+    if (camera.proc.stdin.writableLength > 512 * 1024) {
+      return res.status(429).json({
         ok: false,
-        error: "Encoder busy; retry frame"
+        error: "encoder busy, frame skipped"
       });
     }
 
-    camera.lastFrameAt = Date.now();
-    camera.frameCount++;
-    camera.totalBytes += frame.length;
-    camera.lastFrameSize = frame.length;
+    // Một số JPEG từ ESP32 thiếu EOI (FF D9).
+    // Bổ sung EOI nếu chưa có để FFmpeg dễ giải mã.
+    let jpeg = req.body;
 
-    camera.proc.stdin.write(frame, err => {
-      if (err) {
-        console.error(
-          `[FRAME ${id}] Write error:`,
-          err.message
+    const hasEOI =
+      jpeg.length >= 2 &&
+      jpeg[jpeg.length - 2] === 0xff &&
+      jpeg[jpeg.length - 1] === 0xd9;
+
+    if (!hasEOI) {
+      jpeg = Buffer.concat([
+        jpeg,
+        Buffer.from([0xff, 0xd9])
+      ]);
+
+      camera.recoveredFrames++;
+    }
+
+    try {
+      camera.proc.stdin.write(jpeg);
+
+      camera.lastFrameAt = Date.now();
+      camera.lastFrameSize = jpeg.length;
+      camera.frameCount++;
+      camera.totalBytes += jpeg.length;
+
+      if (camera.frameCount === 1) {
+        console.log(
+          `[CAMERA ${id}] First JPEG received: ${jpeg.length} bytes`
         );
       }
-    });
 
-    res.sendStatus(202);
+      if (camera.frameCount % 20 === 0) {
+        console.log(
+          `[CAMERA ${id}] Frames=${camera.frameCount}, LastJPEG=${jpeg.length} bytes`
+        );
+      }
+
+      res.sendStatus(202);
+
+    } catch (error) {
+      camera.encoderError = error.message;
+
+      console.error(
+        `[CAMERA ${id}] JPEG write failed:`,
+        error.message
+      );
+
+      res.status(500).json({
+        error: "JPEG write failed"
+      });
+    }
   }
 );
 
-// =====================================================
-// STOP CAMERA API
-// =====================================================
+// --------------------------------------------------
+// CAMERA STATUS
+// --------------------------------------------------
+
+app.get("/api/camera/:id/status", (req, res) => {
+  const { id } = req.params;
+
+  if (!safeId(id)) {
+    return res.status(400).json({
+      error: "invalid camera id"
+    });
+  }
+
+  const camera = cameras.get(id);
+
+  let playlistExists = false;
+  let playlistSize = 0;
+
+  try {
+    const stat = fs.statSync(playlistPath(id));
+    playlistExists = stat.isFile() && stat.size > 0;
+    playlistSize = stat.size;
+  } catch {
+    // Playlist chưa được tạo.
+  }
+
+  const base = baseUrl(req);
+
+  res.json({
+    cameraId: id,
+
+    encoderRunning: isRunning(camera),
+
+    frameCount: camera?.frameCount || 0,
+    lastFrameAt: camera?.lastFrameAt || null,
+    lastFrameSize: camera?.lastFrameSize || 0,
+    totalBytes: camera?.totalBytes || 0,
+
+    recoveredFrames: camera?.recoveredFrames || 0,
+
+    playlistExists,
+    playlistSize,
+    segmentCount: countSegments(id),
+
+    encoderError: camera?.encoderError || null,
+
+    output: `${OUTPUT_WIDTH}x${OUTPUT_HEIGHT}`,
+    fps: OUTPUT_FPS,
+
+    streamUrl:
+      `${base}/hls/${id}/index.m3u8`
+  });
+});
+
+// --------------------------------------------------
+// STOP CAMERA
+// --------------------------------------------------
 
 app.post(
   "/api/camera/:id/stop",
-  requireAuth,
   (req, res) => {
+    if (!authorized(req)) {
+      return res.sendStatus(401);
+    }
+
     const { id } = req.params;
 
     if (!safeId(id)) {
       return res.status(400).json({
-        ok: false,
-        error: "Invalid camera ID"
+        error: "invalid camera id"
       });
     }
 
@@ -445,286 +536,14 @@ app.post(
 
     res.json({
       ok: true,
-      cameraId: id,
-      message: "Camera stopped"
+      cameraId: id
     });
   }
 );
 
-// =====================================================
-// CAMERA STATUS API
-// =====================================================
-
-app.get(
-  "/api/camera/:id/status",
-  (req, res) => {
-    const { id } = req.params;
-
-    if (!safeId(id)) {
-      return res.status(400).json({
-        ok: false,
-        error: "Invalid camera ID"
-      });
-    }
-
-    const camera = cameras.get(id);
-    const files = getCameraFiles(id);
-
-    const encoderRunning = Boolean(
-      camera &&
-      camera.proc &&
-      !camera.proc.killed &&
-      camera.proc.exitCode === null
-    );
-
-    const streamUrl = PUBLIC_BASE_URL
-      ? `${PUBLIC_BASE_URL}/hls/${id}/index.m3u8`
-      : null;
-
-    res.setHeader("Cache-Control", "no-store");
-
-    res.json({
-      cameraId: id,
-      encoderRunning,
-      frameCount: camera?.frameCount || 0,
-      lastFrameAt: camera?.lastFrameAt || null,
-      lastFrameSize: camera?.lastFrameSize || 0,
-      totalBytes: camera?.totalBytes || 0,
-      playlistExists: files.playlistExists,
-      segmentCount: files.segmentCount,
-      encoderError: camera?.encoderError || null,
-      streamUrl
-    });
-  }
-);
-
-// =====================================================
-// HLS STATIC FILE SERVER
-// =====================================================
-
-app.use(
-  "/hls",
-  express.static(ROOT, {
-    index: false,
-    fallthrough: true,
-
-    setHeaders(res, filePath) {
-      if (filePath.endsWith(".m3u8")) {
-        res.setHeader(
-          "Content-Type",
-          "application/vnd.apple.mpegurl"
-        );
-
-        res.setHeader(
-          "Cache-Control",
-          "no-cache, no-store, must-revalidate"
-        );
-      }
-
-      if (filePath.endsWith(".ts")) {
-        res.setHeader(
-          "Content-Type",
-          "video/mp2t"
-        );
-
-        res.setHeader(
-          "Cache-Control",
-          "no-cache"
-        );
-      }
-
-      res.setHeader(
-        "Access-Control-Allow-Origin",
-        "*"
-      );
-    }
-  })
-);
-
-// =====================================================
-// CAMERA VIEWER PAGE
-// =====================================================
-
-app.get("/viewer/:id", (req, res) => {
-  const { id } = req.params;
-
-  if (!safeId(id)) {
-    return res.status(400).send("Invalid camera ID");
-  }
-
-  const html = `<!DOCTYPE html>
-<html lang="vi">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-
-<title>T-Corp Camera Viewer - ${id}</title>
-
-<style>
-* {
-  box-sizing: border-box;
-}
-
-body {
-  margin: 0;
-  background: #101114;
-  color: #fff;
-  font-family: Arial, sans-serif;
-}
-
-header {
-  height: 56px;
-  padding: 0 18px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  background: #202127;
-}
-
-.title {
-  font-size: 16px;
-  font-weight: bold;
-}
-
-.status {
-  font-size: 13px;
-  color: #ffca28;
-}
-
-.player {
-  width: 100%;
-  height: calc(100vh - 56px);
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  background: #000;
-}
-
-video {
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
-  background: #000;
-}
-
-@media (max-width: 600px) {
-  header {
-    height: 48px;
-  }
-
-  .player {
-    height: calc(100vh - 48px);
-  }
-}
-</style>
-</head>
-
-<body>
-
-<header>
-  <div class="title">T-Corp Camera: ${id}</div>
-  <div class="status" id="status">Đang kết nối...</div>
-</header>
-
-<div class="player">
-  <video
-    id="video"
-    controls
-    autoplay
-    muted
-    playsinline>
-  </video>
-</div>
-
-<script src="https://cdn.jsdelivr.net/npm/hls.js@1"></script>
-
-<script>
-const video = document.getElementById("video");
-const statusText = document.getElementById("status");
-
-const streamUrl = "/hls/${id}/index.m3u8";
-
-let hls = null;
-
-function setStatus(text, color) {
-  statusText.textContent = text;
-  statusText.style.color = color || "#ffca28";
-}
-
-function startPlayback() {
-  if (Hls.isSupported()) {
-    hls = new Hls({
-      enableWorker: true,
-      lowLatencyMode: true,
-      liveSyncDurationCount: 2,
-      maxLiveSyncPlaybackRate: 1.5,
-      manifestLoadingMaxRetry: 6,
-      levelLoadingMaxRetry: 6,
-      fragLoadingMaxRetry: 6
-    });
-
-    hls.loadSource(streamUrl);
-    hls.attachMedia(video);
-
-    hls.on(Hls.Events.MANIFEST_PARSED, function() {
-      setStatus("Đã kết nối - đang phát", "#35d07f");
-
-      video.play().catch(function() {
-        setStatus("Đã sẵn sàng - nhấn Play", "#35d07f");
-      });
-    });
-
-    hls.on(Hls.Events.ERROR, function(event, data) {
-      console.error("HLS error:", data);
-
-      if (data.fatal) {
-        setStatus("Lỗi phát video - đang thử lại", "#ff5252");
-
-        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-          hls.startLoad();
-        } else if (
-          data.type === Hls.ErrorTypes.MEDIA_ERROR
-        ) {
-          hls.recoverMediaError();
-        } else {
-          hls.destroy();
-          setTimeout(startPlayback, 3000);
-        }
-      }
-    });
-
-  } else if (
-    video.canPlayType("application/vnd.apple.mpegurl")
-  ) {
-    video.src = streamUrl;
-
-    video.addEventListener("loadedmetadata", function() {
-      setStatus("Đã kết nối", "#35d07f");
-      video.play().catch(function() {});
-    });
-
-    video.addEventListener("error", function() {
-      setStatus("Không thể phát video", "#ff5252");
-    });
-
-  } else {
-    setStatus("Trình duyệt không hỗ trợ HLS", "#ff5252");
-  }
-}
-
-startPlayback();
-</script>
-
-</body>
-</html>`;
-
-  res.setHeader("Cache-Control", "no-store");
-  res.type("html").send(html);
-});
-
-// =====================================================
+// --------------------------------------------------
 // 404
-// =====================================================
+// --------------------------------------------------
 
 app.use((req, res) => {
   res.status(404).json({
@@ -734,15 +553,32 @@ app.use((req, res) => {
   });
 });
 
-// =====================================================
-// SERVER START
-// =====================================================
+// --------------------------------------------------
+// SERVER ERROR
+// --------------------------------------------------
+
+app.use((error, _req, res, _next) => {
+  console.error("[SERVER ERROR]", error);
+
+  res.status(500).json({
+    ok: false,
+    error: "Internal server error"
+  });
+});
+
+// --------------------------------------------------
+// START SERVER
+// --------------------------------------------------
 
 app.listen(PORT, "0.0.0.0", () => {
-  console.log("==================================");
-  console.log("T-Corp Camera Gateway v2.0.0");
+  console.log("====================================");
+  console.log(" T-CORP CAMERA GATEWAY v3.0.0");
+  console.log("====================================");
   console.log(`Port: ${PORT}`);
-  console.log(`Public URL: ${PUBLIC_BASE_URL || "Not configured"}`);
+  console.log(`HLS folder: ${ROOT}`);
   console.log(`FFmpeg: ${ffmpegInstaller.path}`);
-  console.log("==================================");
+  console.log(`Public URL: ${PUBLIC_BASE_URL || "Auto"}`);
+  console.log(`Video: ${OUTPUT_WIDTH}x${OUTPUT_HEIGHT}`);
+  console.log(`FPS: ${OUTPUT_FPS}`);
+  console.log("Server started successfully");
 });

@@ -138,6 +138,16 @@ app.get("/health", (_req, res) => {
   });
 });
 
+// CORS is required because the Blynk HTML Widget fetches camera status
+// from the Render origin while running inside the Blynk WebView.
+app.use("/api", (req, res, next) => {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type");
+  if (req.method === "OPTIONS") return res.sendStatus(204);
+  next();
+});
+
 app.post(
   "/api/camera/:id/frame",
   express.raw({ type: ["image/jpeg", "application/octet-stream"], limit: MAX_JPEG_SIZE }),
